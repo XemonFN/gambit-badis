@@ -387,7 +387,8 @@ main:has(#v-analyse:not([hidden])){max-width:1480px}
   #anaGames{order:0}.gpi{flex-basis:170px;padding:8px}
   #pTop{order:1}#v-analyse .bwrap{order:2}#pBot{order:3}#v-analyse .rpanel{order:4;margin-top:6px}#v-analyse .tools{order:5}
   #v-entrainement .drill > .view{display:contents}
-  #v-analyse .rpanel{display:flex;flex-direction:column}#v-analyse .rp-head{order:1}#varbar{order:2}#anaProg{order:2}#rpSum,#rpMove{order:3}#v-analyse .rp-graph{order:4;padding-bottom:12px}#rpFoot{order:5}
+  .lvlrow{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}.lvlrow b{color:var(--ink);font-weight:600}
+#v-analyse .rpanel{display:flex;flex-direction:column}#v-analyse .rp-head{order:1}#varbar{order:2}#anaProg{order:2}#rpSum,#rpMove{order:3}#v-analyse .rp-graph{order:4;padding-bottom:12px}#rpFoot{order:5}
   #dTop{order:1}#dboard{order:2;margin-inline:-10px;width:calc(100% + 20px);max-width:none}#drillCard{order:3}#dNav{order:4}#v-entrainement .card{order:5}
   .ana,.drill{min-width:0;width:100%}
   #dTop{min-width:0;max-width:100%;overflow:hidden}#dTop .row > :last-child:not(button){display:none}
@@ -503,11 +504,13 @@ main:has(#v-analyse:not([hidden])){max-width:1480px}
           <div>
             <label class="note" for="userIn">Joueur (pseudo chess.com)</label>
             <div class="row" style="flex-wrap:nowrap"><input type="text" id="userIn" value="" autocapitalize="off" autocomplete="off"><button class="btn small" id="userSave">Changer</button></div>
-            <label class="note" for="depthSel">Profondeur d’analyse</label>
+            <label class="note" for="depthSel">Niveau d’analyse de tes nouvelles parties</label>
             <select id="depthSel">
-              <option value="rapide">Rapide (≈ 1 min par partie)</option>
-              <option value="profonde">Profonde (≈ 3 min par partie, plus précis)</option>
+              <option value="eclair">Éclair (≈ 15 s par partie)</option>
+              <option value="rapide">Normale (≈ 1 min par partie)</option>
+              <option value="profonde">Poussée (≈ 3 min par partie, la plus précise)</option>
             </select>
+            <div class="note">Chaque analyse est enregistrée sur l’appareil : une partie déjà analysée ne l’est plus jamais à nouveau. Pour pousser une partie précise, ouvre-la et touche « Analyse poussée ».</div>
             <div class="status" id="engineStatus">Moteur : en attente</div>
             <div class="status" id="storeStatus"></div>
           </div>
@@ -599,6 +602,13 @@ var $$ = function(s, r){ return Array.prototype.slice.call((r||document).querySe
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
 var FR = C.sanFr;
 var DAY = 86400000;
+// niveaux d'analyse (mots de passe internes inchangés pour garder les analyses déjà enregistrées)
+var LEVELS = {
+  eclair:   { n: 0, label: 'Éclair',  time: '≈ 15 s' },
+  rapide:   { n: 1, label: 'Normale', time: '≈ 1 min' },
+  profonde: { n: 2, label: 'Poussée', time: '≈ 3 min' }
+};
+function lvlN(m){ return LEVELS[m] ? LEVELS[m].n : 1; }
 var INTERVALS = [0, 1, 3, 7, 16, 35];
 
 var DEMO_PGN = '[Event "Partie de l\'Opéra (exemple)"]\n[Site "Paris"]\n[Date "1858.11.02"]\n[White "Paul Morphy"]\n[Black "Duc de Brunswick et comte Isouard"]\n[Result "1-0"]\n[ECO "C41"]\n[Opening "Défense Philidor"]\n\n1. e4 e5 2. Nf3 d6 3. d4 Bg4 4. dxe5 Bxf3 5. Qxf3 dxe5 6. Bc4 Nf6 7. Qb3 Qe7 8. Nc3 c6 9. Bg5 b5 10. Nxb5 cxb5 11. Bxb5+ Nbd7 12. O-O-O Rd8 13. Rxd7 Rxd7 14. Rd1 Qe6 15. Bxd7+ Nxd7 16. Qb8+ Nxb8 17. Rd8# 1-0';
@@ -618,6 +628,40 @@ var S = {
 };
 
 // ---------------- stockage ----------------
+// IndexedDB : grande capacité (des centaines de Mo), une entrée par partie / analyse / exercice.
+// localStorage (5 Mo max) débordait avec beaucoup de parties : les analyses n'étaient plus enregistrées.
+var IDB = {
+  db: null,
+  open: function(){
+    if (IDB.p) return IDB.p;
+    IDB.p = new Promise(function(res, rej){
+      if (!window.indexedDB) { rej(new Error('pas d’IndexedDB')); return; }
+      var rq; try { rq = indexedDB.open('badis-gambit', 1); } catch(e){ rej(e); return; }
+      rq.onupgradeneeded = function(){ rq.result.createObjectStore('kv'); };
+      rq.onsuccess = function(){ IDB.db = rq.result; res(IDB.db); };
+      rq.onerror = function(){ rej(rq.error); };
+      setTimeout(function(){ rej(new Error('délai')); }, 6000);
+    });
+    return IDB.p;
+  },
+  tx: function(mode, fn){
+    return IDB.open().then(function(db){ return new Promise(function(res, rej){
+      var t = db.transaction('kv', mode), st = t.objectStore('kv'), out = fn(st);
+      t.oncomplete = function(){ res(out && out.result !== undefined ? out.result : out); };
+      t.onerror = t.onabort = function(){ rej(t.error); };
+    }); });
+  },
+  put: function(k, v){ return IDB.tx('readwrite', function(st){ st.put(v, k); }); },
+  putMany: function(list){ return IDB.tx('readwrite', function(st){ list.forEach(function(x){ st.put(x[1], x[0]); }); }); },
+  del: function(k){ return IDB.tx('readwrite', function(st){ st.delete(k); }); },
+  prefix: function(pre){
+    return IDB.open().then(function(db){ return new Promise(function(res, rej){
+      var out = [], t = db.transaction('kv', 'readonly'), rq = t.objectStore('kv').openCursor(IDBKeyRange.bound(pre, pre + '\uffff'));
+      rq.onsuccess = function(){ var c = rq.result; if (c) { out.push([c.key, c.value]); c.continue(); } };
+      t.oncomplete = function(){ res(out); }; t.onerror = function(){ rej(t.error); };
+    }); });
+  }
+};
 var Store = {
   kind: 'local', base: null,
   // les données de chaque joueur sont rangées à part : plusieurs personnes peuvent utiliser le site
@@ -625,23 +669,49 @@ var Store = {
   key: function(k){ return Store.PER_USER[k] && S.user ? 'cc:u:' + S.user.toLowerCase() + ':' + k : 'cc:' + k; },
   raw: function(key, d){ try{ var v = localStorage.getItem(key); return v ? JSON.parse(v) : d; }catch(e){ return d; } },
   lsGet: function(k, d){ return Store.raw(Store.key(k), d); },
+  big: false,   // true : parties / analyses / exercices rangés dans IndexedDB
+  BIG: { games: 1, analyses: 1, drills: 1 },
+  ik: function(coll, id){ return 'u:' + S.user.toLowerCase() + ':' + coll + ':' + id; },
   lsSet: function(k, v){
+    if (Store.big && Store.BIG[k]) return;
     if (k === 'games' || k === 'analyses') { var o = {}; Object.keys(v).forEach(function(id){ if (!(S.games[id] && S.games[id].demo)) o[id] = v[id]; }); v = o; }
-    try{ localStorage.setItem(Store.key(k), JSON.stringify(v)); }catch(e){}
+    try{ localStorage.setItem(Store.key(k), JSON.stringify(v)); }catch(e){ setStoreStatus('Mémoire de l’appareil pleine : certaines analyses ne sont pas enregistrées.'); }
   },
-  loadUser: function(){
-    S.games = Store.lsGet('games', null); S.analyses = Store.lsGet('analyses', null); S.drills = Store.lsGet('drills', null); S.lastSync = Store.lsGet('lastSync', 0);
+  loadUserLS: function(){
+    S.games = Store.lsGet('games', null); S.analyses = Store.lsGet('analyses', null); S.drills = Store.lsGet('drills', null);
     // ancienne version du site (un seul joueur) : on reprend ses données
     if (!S.games && S.user && S.user.toLowerCase() === 'calcinepascalcinable' && Store.raw('cc:games', null)) {
-      S.games = Store.raw('cc:games', {}); S.analyses = Store.raw('cc:analyses', {}); S.drills = Store.raw('cc:drills', {}); S.lastSync = Store.raw('cc:lastSync', 0);
-      Store.lsSet('games', S.games); Store.lsSet('analyses', S.analyses); Store.lsSet('drills', S.drills); Store.lsSet('lastSync', S.lastSync);
+      S.games = Store.raw('cc:games', {}); S.analyses = Store.raw('cc:analyses', {}); S.drills = Store.raw('cc:drills', {});
+      if (!S.lastSync) S.lastSync = Store.raw('cc:lastSync', 0);
     }
     S.games = S.games || {}; S.analyses = S.analyses || {}; S.drills = S.drills || {};
   },
+  // charge les données du joueur ; au premier passage, déménage localStorage -> IndexedDB
+  loadUser: function(){
+    S.lastSync = Store.lsGet('lastSync', 0);
+    var pre = 'u:' + S.user.toLowerCase() + ':';
+    return IDB.prefix(pre).then(function(rows){
+      Store.big = true;
+      if (rows.length) {
+        S.games = {}; S.analyses = {}; S.drills = {};
+        rows.forEach(function(r){ var rest = r[0].slice(pre.length), k = rest.indexOf(':'), coll = rest.slice(0, k); if (S[coll] && Store.BIG[coll]) S[coll][rest.slice(k + 1)] = r[1]; });
+        return;
+      }
+      Store.loadUserLS();
+      var list = [];
+      ['games', 'analyses', 'drills'].forEach(function(c){ Object.keys(S[c]).forEach(function(id){ if (!(S.games[id] && S.games[id].demo)) list.push([Store.ik(c, id), S[c][id]]); }); });
+      if (!list.length) return;
+      return IDB.putMany(list).then(function(){
+        // déménagement réussi : on libère la place dans localStorage
+        try { ['games', 'analyses', 'drills'].forEach(function(c){ localStorage.removeItem(Store.key(c)); localStorage.removeItem('cc:' + c); }); } catch(e){}
+      });
+    }).catch(function(){ Store.big = false; Store.loadUserLS(); });
+  },
   loadLocal: function(){
-    var legacy = Store.raw('cc:games', null);
     S.user = Store.raw('cc:user', 'CalcinepasCalcinable'); S.mode = Store.raw('cc:mode', S.mode);
-    Store.loadUser();
+    if (!LEVELS[S.mode]) S.mode = 'rapide';
+    if (navigator.storage && navigator.storage.persist) { try { navigator.storage.persist(); } catch(e){} }
+    return Store.loadUser();
   },
   saveLocalAll: function(){ Store.lsSet('games', S.games); Store.lsSet('analyses', S.analyses); Store.lsSet('drills', S.drills); },
   initDb: function(){
@@ -675,14 +745,18 @@ var Store = {
   },
   put: function(coll, id, data){
     S[coll][id] = data;
-    Store.lsSet(coll, S[coll]);
+    if (Store.big && Store.BIG[coll]) {
+      if (!(coll !== 'drills' && S.games[id] && S.games[id].demo) && !(coll === 'drills' && S.games[id.slice(0, id.lastIndexOf('_'))] && S.games[id.slice(0, id.lastIndexOf('_'))].demo))
+        IDB.put(Store.ik(coll, id), data).catch(function(){ setStoreStatus('Enregistrement impossible sur cet appareil.'); });
+    } else Store.lsSet(coll, S[coll]);
     if (Store.kind === 'db' && Store.base && !(S.games[id] && S.games[id].demo)) {
       return Store.base.collection(coll).doc(id).set(JSON.parse(JSON.stringify(data))).catch(function(e){ setStoreStatus('Sauvegarde en ligne impossible (' + (e && e.code || 'erreur') + '), gardée sur cet appareil.'); });
     }
     return Promise.resolve();
   },
   del: function(coll, id){
-    delete S[coll][id]; Store.lsSet(coll, S[coll]);
+    delete S[coll][id];
+    if (Store.big && Store.BIG[coll]) IDB.del(Store.ik(coll, id)).catch(function(){}); else Store.lsSet(coll, S[coll]);
     if (Store.kind === 'db' && Store.base) return Store.base.collection(coll).doc(id).delete().catch(function(){});
     return Promise.resolve();
   },
@@ -809,7 +883,11 @@ var Engine = {
       return ev;
     });
   },
-  stop: function(){ Engine.queue.length = 0; if (Engine.w && Engine.busy) Engine.w.postMessage('stop'); }
+  stop: function(){
+    // les calculs en attente sont libérés (sinon une analyse interrompue pouvait rester bloquée)
+    var q = Engine.queue.splice(0); q.forEach(function(j){ j.resolve({ best: null, lines: {} }); });
+    if (Engine.w && Engine.busy) Engine.w.postMessage('stop');
+  }
 };
 function setEngineStatus(t){ var el = $('#engineStatus'); if (el) el.textContent = t; }
 
@@ -817,7 +895,7 @@ var Run = { token: 0, active: null };
 // analyse interrompue (onglet fermé, iPhone en veille…) : on garde les positions déjà calculées
 var Partial = { get: function(){ try { return JSON.parse(localStorage.getItem('cc:partial') || 'null'); } catch(e){ return null; } },
   set: function(o){ try { if (o) localStorage.setItem('cc:partial', JSON.stringify(o)); else localStorage.removeItem('cc:partial'); } catch(e){} } };
-function analyzeGame(id, onProg, forceMode){
+function analyzeGame(id, onProg, forceMode, auto){
   var g = getGame(id); if (!g) return Promise.reject(new Error('partie illisible'));
   var token = Run.token; var mode = forceMode || S.mode; var owner = S.user;
   return Engine.start().then(function(){
@@ -841,6 +919,7 @@ function analyzeGame(id, onProg, forceMode){
     Partial.set(null);
     if (Run.owner === token) Run.active = null;
     var rec = { mode: mode, at: Date.now(), engine: Engine.id || '', evals: evals.map(slimEval) };
+    if (forceMode === 'eclair' && auto) rec.auto = true;
     return Store.put('analyses', id, rec).then(function(){ delete S.reviews[id]; buildDrills(id); return rec; });
   }, function(e){ if (Run.owner === token) Run.active = null; throw e; });
   });
@@ -1003,7 +1082,8 @@ var ENGINE_TARGET = typeof WebAssembly === 'object' ? 'sf17' : 'sf10';
 function bgFresh(){ return realIds().filter(function(id){ return !S.analyses[id]; }); }
 function needsRefine(a){
   if (!a) return false;
-  if (a.mode === 'eclair') return true;
+  // aperçu automatique : on le complète jusqu'au niveau choisi, une seule fois
+  if (a.auto && lvlN(a.mode) < lvlN(S.mode)) return true;
   return ENGINE_TARGET === 'sf17' && Engine.id !== 'sf10' && a.engine !== 'sf17';
 }
 function bgTodo(){
@@ -1035,7 +1115,8 @@ function bgPump(){
   BG.running = true; BG.id = id; BG.frac = 0;
   Run.token++;
   var last = 0;
-  analyzeGame(id, function(f){ BG.frac = f; if (Date.now() - last > 700) { last = Date.now(); updateBgStatus(); } }, BG.fresh ? 'eclair' : null)
+  var cur = S.analyses[id], target = BG.fresh ? null : (cur && lvlN(cur.mode) > lvlN(S.mode) && !cur.auto ? cur.mode : null);
+  analyzeGame(id, function(f){ BG.frac = f; if (Date.now() - last > 700) { last = Date.now(); updateBgStatus(); } }, BG.fresh ? 'eclair' : target, BG.fresh)
     .then(function(){
       BG.running = false; BG.id = null;
       if (S.tab === 'parties') renderGames(); else if (S.tab === 'analyse' && S.cur === id) renderAnalysis();
@@ -1108,7 +1189,9 @@ $('#userSave').addEventListener('click', function(){
 function switchUser(v){
   Run.token++; Engine.stop(); BG.running = false;
   S.user = v; try { localStorage.setItem('cc:user', JSON.stringify(v)); } catch(e){}
-  Store.loadUser();
+  Store.loadUser().then(function(){ switchUser2(); });
+}
+function switchUser2(){
   S.parsed = {}; S.reviews = {}; S.cur = null; S.vx = null; S.drillCur = null; S.drillState = null;
   DR.order = []; DR.game = null; DR.tag = null; GP.key = ''; PAT.key = '';
   if (!realIds().length) ensureDemo();
@@ -1263,15 +1346,16 @@ function openGame(id, go){
   if (!S.analyses[id] && Run.active !== id) startAnalysis(id);
   else if (!S.analyses[id]) $('#anaStatus').textContent = 'Analyse automatique en cours…';
 }
-function startAnalysis(id){
+function startAnalysis(id, level){
   Run.token++; Engine.stop();
   var prog = $('#anaProg'), bar = $('#anaProg i');
   prog.hidden = false; bar.style.width = '0%';
-  $('#anaStatus').textContent = 'Analyse en cours…';
+  $('#anaStatus').textContent = level ? 'Analyse ' + LEVELS[level].label.toLowerCase() + '…' : 'Analyse en cours…';
+  Run.manual = id;
   renderAnalysis();
-  analyzeGame(id, function(f){ if (S.cur === id) { bar.style.width = (f * 100).toFixed(1) + '%'; $('#anaStatus').textContent = 'Analyse ' + Math.round(f * 100) + ' %'; } }, 'eclair')
-    .then(function(){ if (S.cur === id) { prog.hidden = true; $('#anaStatus').textContent = ''; renderAnalysis(); } renderGamesIfVisible(); setTimeout(bgPump, 500); })
-    .catch(function(e){ if (S.cur === id) { prog.hidden = true; $('#anaStatus').textContent = e && e.message === 'stop' ? 'Analyse interrompue.' : 'Analyse impossible.'; } setTimeout(bgPump, 1500); });
+  analyzeGame(id, function(f){ if (S.cur === id) { bar.style.width = (f * 100).toFixed(1) + '%'; $('#anaStatus').textContent = (level ? LEVELS[level].label + ' · ' : 'Analyse ') + Math.round(f * 100) + ' %'; } }, level || 'eclair', !level)
+    .then(function(){ Run.manual = null; if (S.cur === id) { prog.hidden = true; $('#anaStatus').textContent = ''; renderAnalysis(); } renderGamesIfVisible(); setTimeout(bgPump, 500); })
+    .catch(function(e){ Run.manual = null; if (S.cur === id) { prog.hidden = true; $('#anaStatus').textContent = e && e.message === 'stop' ? 'Analyse interrompue.' : 'Analyse impossible.'; } setTimeout(bgPump, 1500); });
 }
 function renderGamesIfVisible(){ if (S.tab === 'parties') renderGames(); }
 
@@ -1611,7 +1695,13 @@ function renderSummary(g, rev, a, me, id){
       return '<span class="lab' + (z ? ' dim' : '') + '">' + clsIcon(k, 20) + '<span>' + C.CLASSES[k].label + '</span></span><span class="n' + (cw[k] ? '' : ' z') + '">' + cw[k] + '</span><span class="n' + (cb[k] ? '' : ' z') + '">' + cb[k] + '</span>';
     }).join('') + '</div>';
   h += '<div id="aiGameOut">' + (AI.gameOut[id] || '') + '</div>';
+  if (a && !(S.games[id] && S.games[id].demo)) {
+    var L = LEVELS[a.mode] || LEVELS.rapide, busy = Run.manual === id;
+    h += '<div class="lvlrow"><span>Analyse <b>' + L.label.toLowerCase() + '</b> · ' + (a.engine === 'sf17' ? 'Stockfish 17' : 'Stockfish 10') + ' · enregistrée</span>' +
+      (a.mode !== 'profonde' && !busy ? '<button class="btn small" id="deepBtn">Analyse poussée (≈ 3 min)</button>' : busy ? '<span class="note">analyse poussée en cours…</span>' : '') + '</div>';
+  }
   el.innerHTML = h;
+  var db = $('#deepBtn'); if (db) db.addEventListener('click', function(){ startAnalysis(id, 'profonde'); });
 }
 
 function bestLineText(fen, pv, startPly){
@@ -2467,11 +2557,13 @@ function boot(){
     $('#importCard .secttl').textContent = 'ou coller une partie';
   }
   makeCamo();
-  Store.loadLocal();
   applyBoardTheme();
+  Store.loadLocal().then(boot2);
+}
+function boot2(){
   ensureDemo();
   $('#userIn').value = S.user || ''; $('#depthSel').value = S.mode; $('#whoami').textContent = S.user || '';
-  setStoreStatus('Sauvegarde : sur cet appareil.');
+  setStoreStatus(Store.big ? 'Sauvegarde : sur cet appareil (analyses enregistrées).' : 'Sauvegarde : sur cet appareil.');
   setTab('parties');
   updateDue();
   Store.initDb().then(function(ok){
