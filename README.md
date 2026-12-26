@@ -23,7 +23,7 @@ Fonctionne sur Mac et sur iPhone (Safari → Partager → « Sur l’écran d’
 | `manifest.webmanifest`, `icon-*.png` | installation comme appli sur téléphone |
 
 ## Données
-Tout est stocké dans le navigateur de chaque appareil (localStorage) : parties, analyses, progression des exercices. Chaque appareil se synchronise lui-même avec chess.com.
+Tout est stocké dans le navigateur de chaque appareil (IndexedDB) : parties, analyses, progression des exercices. Le site travaille sur les 100 dernières parties (`LIMIT`), chaque partie est analysée une seule fois. Si `core.js` change la lecture ou le classement des coups, augmenter `CACHE_V`. Chaque appareil se synchronise lui-même avec chess.com.
 
 ## Limites connues
 - Le bouton « Pourquoi ? » du coach IA n’existe que dans la version Claude (il demanderait une clé API payante ici).

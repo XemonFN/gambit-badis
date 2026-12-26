@@ -539,11 +539,11 @@ main:has(#v-analyse:not([hidden])){max-width:1480px}
             <div class="row" style="flex-wrap:nowrap"><input type="text" id="userIn" value="" autocapitalize="off" autocomplete="off"><button class="btn small" id="userSave">Changer</button></div>
             <label class="note" for="depthSel">Niveau d’analyse de tes nouvelles parties</label>
             <select id="depthSel">
-              <option value="eclair">Éclair (≈ 15 s par partie)</option>
-              <option value="rapide">Normale (≈ 1 min par partie)</option>
-              <option value="profonde">Poussée (≈ 3 min par partie, la plus précise)</option>
+              <option value="eclair">Éclair (≈ 10 s par partie)</option>
+              <option value="rapide">Normale (≈ 30 s par partie)</option>
+              <option value="profonde">Poussée (≈ 1 à 2 min par partie, la plus précise)</option>
             </select>
-            <div class="note">Chaque analyse est enregistrée sur l’appareil : une partie déjà analysée ne l’est plus jamais à nouveau. Pour pousser une partie précise, ouvre-la et touche « Analyse poussée ».</div>
+            <div class="note">Le site garde tes 100 dernières parties. Chaque analyse est enregistrée sur l’appareil et n’est jamais refaite. Pour pousser une partie précise, ouvre-la et touche « Analyse poussée ».</div>
             <div class="status" id="engineStatus">Moteur : en attente</div>
             <div class="status" id="storeStatus"></div>
           </div>
@@ -637,9 +637,9 @@ var FR = C.sanFr;
 var DAY = 86400000;
 // niveaux d'analyse (mots de passe internes inchangés pour garder les analyses déjà enregistrées)
 var LEVELS = {
-  eclair:   { n: 0, label: 'Éclair',  time: '≈ 15 s' },
-  rapide:   { n: 1, label: 'Normale', time: '≈ 1 min' },
-  profonde: { n: 2, label: 'Poussée', time: '≈ 3 min' }
+  eclair:   { n: 0, label: 'Éclair',  time: '≈ 10 s' },
+  rapide:   { n: 1, label: 'Normale', time: '≈ 30 s' },
+  profonde: { n: 2, label: 'Poussée', time: '≈ 1 à 2 min' }
 };
 function lvlN(m){ return LEVELS[m] ? LEVELS[m].n : 1; }
 var INTERVALS = [0, 1, 3, 7, 16, 35];
@@ -664,37 +664,69 @@ var S = {
 // IndexedDB : grande capacité (des centaines de Mo), une entrée par partie / analyse / exercice.
 // localStorage (5 Mo max) débordait avec beaucoup de parties : les analyses n'étaient plus enregistrées.
 var IDB = {
-  db: null,
+  p: null,
   open: function(){
     if (IDB.p) return IDB.p;
-    IDB.p = new Promise(function(res, rej){
+    var mine = IDB.p = new Promise(function(res, rej){
       if (!window.indexedDB) { rej(new Error('pas d’IndexedDB')); return; }
       var rq; try { rq = indexedDB.open('badis-gambit', 1); } catch(e){ rej(e); return; }
       rq.onupgradeneeded = function(){ rq.result.createObjectStore('kv'); };
-      rq.onsuccess = function(){ IDB.db = rq.result; res(IDB.db); };
+      rq.onsuccess = function(){
+        var db = rq.result;
+        // iPhone : Safari coupe parfois la connexion quand l'appli est en veille, on la rouvre au prochain accès
+        db.onclose = function(){ if (IDB.p === mine) IDB.p = null; };
+        db.onversionchange = function(){ db.close(); if (IDB.p === mine) IDB.p = null; };
+        res(db);
+      };
       rq.onerror = function(){ rej(rq.error); };
-      setTimeout(function(){ rej(new Error('délai')); }, 6000);
+      setTimeout(function(){ rej(new Error('délai')); }, 8000);
     });
-    return IDB.p;
+    mine.catch(function(){ if (IDB.p === mine) IDB.p = null; });
+    return mine;
   },
-  tx: function(mode, fn){
-    return IDB.open().then(function(db){ return new Promise(function(res, rej){
-      var t = db.transaction('kv', mode), st = t.objectStore('kv'), out = fn(st);
-      t.oncomplete = function(){ res(out && out.result !== undefined ? out.result : out); };
-      t.onerror = t.onabort = function(){ rej(t.error); };
-    }); });
+  // chaque accès est retenté (connexion rouverte) avant d'abandonner
+  run: function(fn, tries){
+    var used;
+    return IDB.open().then(function(db){ used = IDB.p; return new Promise(function(res, rej){ try { fn(db, res, rej); } catch(e){ rej(e); } }); })
+      .catch(function(e){
+        if (IDB.p === used) IDB.p = null;
+        if (!window.indexedDB || (tries || 0) >= 2) throw e;
+        return new Promise(function(r){ setTimeout(r, 300); }).then(function(){ return IDB.run(fn, (tries || 0) + 1); });
+      });
   },
-  put: function(k, v){ return IDB.tx('readwrite', function(st){ st.put(v, k); }); },
-  putMany: function(list){ return IDB.tx('readwrite', function(st){ list.forEach(function(x){ st.put(x[1], x[0]); }); }); },
-  del: function(k){ return IDB.tx('readwrite', function(st){ st.delete(k); }); },
-  prefix: function(pre){
-    return IDB.open().then(function(db){ return new Promise(function(res, rej){
-      var out = [], t = db.transaction('kv', 'readonly'), rq = t.objectStore('kv').openCursor(IDBKeyRange.bound(pre, pre + '\uffff'));
-      rq.onsuccess = function(){ var c = rq.result; if (c) { out.push([c.key, c.value]); c.continue(); } };
-      t.oncomplete = function(){ res(out); }; t.onerror = function(){ rej(t.error); };
-    }); });
-  }
+  write: function(fn){ return IDB.run(function(db, res, rej){
+    var t = db.transaction('kv', 'readwrite'); t.oncomplete = function(){ res(); }; t.onerror = t.onabort = function(){ rej(t.error || new Error('écriture')); }; fn(t.objectStore('kv'));
+  }); },
+  put: function(k, v){ return IDB.write(function(st){ st.put(v, k); }); },
+  putMany: function(list){ return IDB.write(function(st){ list.forEach(function(x){ st.put(x[1], x[0]); }); }); },
+  del: function(k){ return IDB.write(function(st){ st.delete(k); }); },
+  get: function(k){ return IDB.run(function(db, res, rej){ var rq = db.transaction('kv', 'readonly').objectStore('kv').get(k); rq.onsuccess = function(){ res(rq.result); }; rq.onerror = function(){ rej(rq.error); }; }); },
+  prefix: function(pre){ return IDB.run(function(db, res, rej){
+    var st = db.transaction('kv', 'readonly').objectStore('kv'), r = IDBKeyRange.bound(pre, pre + '\uffff'), ks, vs;
+    var end = function(){ if (ks && vs) res(ks.map(function(k, i){ return [k, vs[i]]; })); };
+    var a = st.getAllKeys(r), b = st.getAll(r);
+    a.onsuccess = function(){ ks = a.result; end(); }; b.onsuccess = function(){ vs = b.result; end(); };
+    a.onerror = b.onerror = function(){ rej(a.error || b.error); };
+  }); }
 };
+// le site ne garde à l'écran que les dernières parties ; les plus anciennes restent sur le disque
+var LIMIT = 100;
+function quickTs(pgn){
+  var d = pgn.match(/\[(?:UTCDate|Date) "(\d{4})\.(\d\d)\.(\d\d)"\]/), u = pgn.match(/\[UTCDate "(\d{4})\.(\d\d)\.(\d\d)"\]/) || d, t = pgn.match(/\[UTCTime "(\d\d):(\d\d):(\d\d)"\]/) || pgn.match(/\[EndTime "(\d+):(\d\d):(\d\d)/) || [0, 0, 0, 0];
+  return u ? Date.UTC(+u[1], u[2] - 1, +u[3], +t[1], +t[2], +t[3]) : 0;
+}
+function trimGames(){
+  var ids = Object.keys(S.games).filter(function(id){ var r = S.games[id]; return !r.demo && r.src !== 'pgn'; });
+  if (ids.length <= LIMIT) return;
+  var ts = {}; ids.forEach(function(id){ ts[id] = quickTs(S.games[id].pgn) || S.games[id].added || 0; });
+  ids.sort(function(a, b){ return ts[b] - ts[a]; }).slice(LIMIT).forEach(function(id){ if (id === S.cur) return; delete S.games[id]; delete S.analyses[id]; delete S.parsed[id]; delete S.reviews[id]; });
+}
+var CACHE_V = 1;   // à augmenter si core.js change la lecture ou le classement des coups
+function saveCache(id){
+  if (!Store.big || !S.games[id] || S.games[id].demo) return;
+  var g = S.parsed[id], r = getReview(id); if (!g) return;
+  IDB.put(Store.ik('cache', id), { v: CACHE_V, g: g, rev: r, at: r ? r._at : 0 }).catch(function(){});
+}
 var Store = {
   kind: 'local', base: null,
   // les données de chaque joueur sont rangées à part : plusieurs personnes peuvent utiliser le site
@@ -725,20 +757,26 @@ var Store = {
     var pre = 'u:' + S.user.toLowerCase() + ':';
     return IDB.prefix(pre).then(function(rows){
       Store.big = true;
-      if (rows.length) {
-        S.games = {}; S.analyses = {}; S.drills = {};
-        rows.forEach(function(r){ var rest = r[0].slice(pre.length), k = rest.indexOf(':'), coll = rest.slice(0, k); if (S[coll] && Store.BIG[coll]) S[coll][rest.slice(k + 1)] = r[1]; });
-        return;
-      }
-      Store.loadUserLS();
-      var list = [];
-      ['games', 'analyses', 'drills'].forEach(function(c){ Object.keys(S[c]).forEach(function(id){ if (!(S.games[id] && S.games[id].demo)) list.push([Store.ik(c, id), S[c][id]]); }); });
+      Store.loadUserLS();   // restes éventuels de l'ancien stockage : fusionnés, jamais perdus
+      var ls = { games: S.games, analyses: S.analyses, drills: S.drills }, cache = {}, list = [];
+      S.games = {}; S.analyses = {}; S.drills = {};
+      rows.forEach(function(r){
+        var rest = r[0].slice(pre.length), k = rest.indexOf(':'), coll = rest.slice(0, k), id = rest.slice(k + 1);
+        if (coll === 'cache') cache[id] = r[1]; else if (Store.BIG[coll]) S[coll][id] = r[1];
+      });
+      Object.keys(ls).forEach(function(c){ Object.keys(ls[c]).forEach(function(id){ if (S[c][id] || (ls.games[id] && ls.games[id].demo)) return; S[c][id] = ls[c][id]; list.push([Store.ik(c, id), ls[c][id]]); }); });
+      trimGames();
+      // parties déjà lues et revues déjà calculées : la page s'ouvre sans rien recalculer
+      Object.keys(cache).forEach(function(id){
+        var c = cache[id]; if (!S.games[id] || !c || c.v !== CACHE_V) return;
+        S.parsed[id] = c.g;
+        if (c.rev && S.analyses[id] && c.at === S.analyses[id].at) { c.rev._at = c.at; S.reviews[id] = c.rev; }
+      });
       if (!list.length) return;
       return IDB.putMany(list).then(function(){
-        // déménagement réussi : on libère la place dans localStorage
-        try { ['games', 'analyses', 'drills'].forEach(function(c){ localStorage.removeItem(Store.key(c)); localStorage.removeItem('cc:' + c); }); } catch(e){}
-      });
-    }).catch(function(){ Store.big = false; Store.loadUserLS(); });
+        try { ['games', 'analyses', 'drills'].forEach(function(c){ localStorage.removeItem(Store.key(c)); if (S.user.toLowerCase() === 'calcinepascalcinable') localStorage.removeItem('cc:' + c); }); } catch(e){}
+      }).catch(function(){});
+    }, function(){ Store.big = false; Store.loadUserLS(); trimGames(); });
   },
   loadLocal: function(){
     S.user = Store.raw('cc:user', 'CalcinepasCalcinable'); S.mode = Store.raw('cc:mode', S.mode);
@@ -780,7 +818,8 @@ var Store = {
     S[coll][id] = data;
     if (Store.big && Store.BIG[coll]) {
       if (!(coll !== 'drills' && S.games[id] && S.games[id].demo) && !(coll === 'drills' && S.games[id.slice(0, id.lastIndexOf('_'))] && S.games[id.slice(0, id.lastIndexOf('_'))].demo))
-        IDB.put(Store.ik(coll, id), data).catch(function(){ setStoreStatus('Enregistrement impossible sur cet appareil.'); });
+        return IDB.put(Store.ik(coll, id), data).then(function(){ Store.failed = false; }, function(){ Store.failed = true; setStoreStatus('Enregistrement impossible sur cet appareil.'); });
+      return Promise.resolve();
     } else Store.lsSet(coll, S[coll]);
     if (Store.kind === 'db' && Store.base && !(S.games[id] && S.games[id].demo)) {
       return Store.base.collection(coll).doc(id).set(JSON.parse(JSON.stringify(data))).catch(function(e){ setStoreStatus('Sauvegarde en ligne impossible (' + (e && e.code || 'erreur') + '), gardée sur cet appareil.'); });
@@ -828,79 +867,117 @@ function sortedIds(){
 function realIds(){ return sortedIds().filter(function(id){ return !S.games[id].demo; }); }
 
 function importPgns(texts, source){
-  var added = 0, skipped = 0, dup = 0;
-  var pending = [];
-  texts.forEach(function(t){
-    var g = C.parseGame(t);
-    if (!g || g.uci.length < 2) { skipped++; return; }
-    if (S.games[g.id]) { dup++; return; }
-    S.parsed[g.id] = g;
-    var rec = { pgn: t, added: Date.now(), src: source };
-    if (!C.myColor(g, S.user)) rec.me = 'w';
-    pending.push([g.id, rec]); added++;
-  });
-  // on écrit une partie à la fois
-  return pending.reduce(function(p, it){ return p.then(function(){ return Store.put('games', it[0], it[1]); }); }, Promise.resolve()).then(function(){
-    if (added) { Object.keys(S.games).forEach(function(id){ if (S.games[id].demo) { Store.del('games', id); delete S.analyses[id]; } }); }
+  var added = 0, skipped = 0, dup = 0, user = S.user;
+  // une partie à la fois, en rendant la main à la page : pas de gel pendant l'import
+  return texts.reduce(function(p, t){
+    return p.then(function(){
+      if (S.user !== user) return;
+      var lk = t.match(/\[Link "[^"]*?(\d+)\/?"\]/);
+      if (lk && S.games['g' + lk[1]]) { dup++; return; }
+      var g = C.parseGame(t);
+      if (!g || g.uci.length < 2) { skipped++; return; }
+      if (S.games[g.id]) { dup++; return; }
+      S.parsed[g.id] = g;
+      var rec = { pgn: t, added: Date.now(), src: source };
+      if (!C.myColor(g, S.user)) rec.me = 'w';
+      added++;
+      return Store.put('games', g.id, rec).then(function(){ saveCache(g.id); return new Promise(function(r){ setTimeout(r, 0); }); });
+    });
+  }, Promise.resolve()).then(function(){
+    if (added) { Object.keys(S.games).forEach(function(id){ if (S.games[id].demo) { Store.del('games', id); delete S.analyses[id]; } }); trimGames(); }
     return { added: added, skipped: skipped, dup: dup };
   });
 }
 
 // ---------------- moteur ----------------
+// plusieurs Stockfish en parallèle : chacun calcule une position différente de la partie
 var Engine = {
-  w: null, ready: null, queue: [], busy: null, kind: '',
+  ready: null, queue: [], slots: [], kind: '', id: '', file: '',
+  size: function(){
+    var hc = navigator.hardwareConcurrency || 2, mobile = /iPhone|iPad|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent));
+    return Math.max(1, Math.min(mobile ? 2 : 4, Math.floor(hc / 2)));
+  },
+  boot: function(file, ms){
+    return new Promise(function(res, rej){
+      var w; try { w = new Worker(file); } catch(e){ rej(e); return; }
+      var t = setTimeout(function(){ try{w.terminate();}catch(e){} rej(new Error('délai')); }, ms);
+      w.onerror = function(e){ clearTimeout(t); try{w.terminate();}catch(x){} rej(new Error('moteur')); };
+      w.onmessage = function(e){ if (String(e.data).indexOf('uciok') === 0) { clearTimeout(t); res(w); } };
+      w.postMessage('uci');
+    });
+  },
+  attach: function(slot, w){
+    slot.w = w;
+    w.onmessage = function(e){ if (slot.w === w) Engine.onLine(slot, String(e.data)); };
+    w.onerror = function(){ if (slot.w === w) Engine.restart(slot); };
+    w.postMessage('setoption name Hash value 16');
+    w.postMessage('setoption name MultiPV value 2');
+    w.postMessage('isready');
+    Engine.pump();
+  },
   start: function(){
     if (Engine.ready) return Engine.ready;
-    function boot(file, ms){
-      return new Promise(function(res, rej){
-        var w; try { w = new Worker(file); } catch(e){ rej(e); return; }
-        var t = setTimeout(function(){ try{w.terminate();}catch(e){} rej(new Error('délai')); }, ms);
-        w.onerror = function(e){ clearTimeout(t); try{w.terminate();}catch(x){} rej(e); };
-        w.onmessage = function(e){ if (String(e.data).indexOf('uciok') === 0) { clearTimeout(t); res(w); } };
-        w.postMessage('uci');
-      });
-    }
     var wasmOk = typeof WebAssembly === 'object';
     setEngineStatus('Moteur : démarrage…');
-    Engine.ready = (wasmOk ? boot('sf17.js', 30000).then(function(w){ Engine.kind = 'Stockfish 17.1 NNUE'; Engine.id = 'sf17'; return w; }) : Promise.reject())
-      .catch(function(){ return wasmOk ? boot('stockfish.wasm.js', 9000).then(function(w){ Engine.kind = 'Stockfish 10 (WebAssembly)'; Engine.id = 'sf10'; return w; }) : Promise.reject(); })
-      .catch(function(){ return boot('stockfish.js', 20000).then(function(w){ Engine.kind = 'Stockfish 10 (JavaScript)'; Engine.id = 'sf10'; return w; }); })
+    var is = function(file, id, kind){ return function(w){ Engine.file = file; Engine.id = id; Engine.kind = kind; return w; }; };
+    // connexion lente : on réessaie Stockfish 17 plus tard au lieu de passer à l'ancien moteur, moins fort
+    var slow = function(e){ if (e && e.message === 'délai') throw e; };
+    Engine.ready = (wasmOk ? Engine.boot('sf17.js', 60000).then(is('sf17.js', 'sf17', 'Stockfish 17.1 NNUE')) : Promise.reject(new Error('wasm')))
+      .catch(function(e){ slow(e); if (!wasmOk) throw e; return Engine.boot('stockfish.wasm.js', 15000).then(is('stockfish.wasm.js', 'sf10', 'Stockfish 10 (WebAssembly)')); })
+      .catch(function(e){ slow(e); return Engine.boot('stockfish.js', 20000).then(is('stockfish.js', 'sf10', 'Stockfish 10 (JavaScript)')); })
       .then(function(w){
-        Engine.w = w;
-        w.onmessage = function(e){ Engine.onLine(String(e.data)); };
-        w.postMessage('setoption name Hash value 16');
-        w.postMessage('setoption name MultiPV value 2');
-        w.postMessage('isready');
+        var first = {}; Engine.slots = [first]; Engine.attach(first, w);
+        for (var i = 1; i < Engine.size(); i++) (function(){ var sl = {}; Engine.boot(Engine.file, 60000).then(function(w2){ Engine.slots.push(sl); Engine.attach(sl, w2); }, function(){}); })();
         setEngineStatus('Moteur : ' + Engine.kind + ' prêt');
-        return w;
-      }).catch(function(e){ setEngineStatus('Moteur indisponible sur cet appareil.'); Engine.ready = null; throw e; });
+      }).catch(function(e){ setEngineStatus('Moteur indisponible pour l’instant.'); Engine.ready = null; throw e; });
     return Engine.ready;
   },
-  onLine: function(l){
-    var job = Engine.busy; if (!job) return;
+  onLine: function(slot, l){
+    var job = slot.job; if (!job) return;
     if (l.indexOf('info') === 0 && l.indexOf(' pv ') > 0) {
       var mp = l.match(/ multipv (\d+)/); var k = mp ? +mp[1] : 1;
       var cp = l.match(/ score cp (-?\d+)/), mt = l.match(/ score mate (-?\d+)/);
       if (/ (lowerbound|upperbound)/.test(l)) return;
       job.lines[k] = { cp: cp ? +cp[1] : null, mate: mt ? +mt[1] : null, pv: l.split(' pv ')[1].trim().split(' ').slice(0, 14) };
     } else if (l.indexOf('bestmove') === 0) {
-      Engine.busy = null;
-      job.resolve({ best: l.split(' ')[1], lines: job.lines });
+      clearTimeout(slot.timer); slot.job = null;
+      if (job.lines[1]) job.resolve({ best: l.split(' ')[1], lines: job.lines }); else job.reject(new Error('moteur'));
       Engine.pump();
     }
   },
   pump: function(){
-    if (Engine.busy || !Engine.queue.length || !Engine.w) return;
-    var job = Engine.queue.shift(); Engine.busy = job;
-    Engine.w.postMessage('position fen ' + job.fen);
-    Engine.w.postMessage('go depth ' + job.depth + ' movetime ' + job.movetime);
-  },
-  raw: function(fen, depth, movetime){
-    return Engine.start().then(function(){
-      return new Promise(function(res){ Engine.queue.push({ fen: fen, depth: depth, movetime: movetime, lines: {}, resolve: res }); Engine.pump(); });
+    Engine.slots.forEach(function(slot){
+      if (slot.job || !slot.w || !Engine.queue.length) return;
+      var job = slot.job = Engine.queue.shift(); job.lines = {};
+      // garde-fou : un moteur muet est relancé, l'analyse ne reste jamais bloquée
+      slot.timer = setTimeout(function(){ if (slot.job === job) Engine.restart(slot); }, job.movetime + 12000);
+      slot.w.postMessage('position fen ' + job.fen);
+      slot.w.postMessage('go depth ' + job.depth + ' movetime ' + job.movetime);
     });
   },
-  evalPos: function(fen, mode){
+  restart: function(slot){
+    var job = slot.job; clearTimeout(slot.timer); slot.job = null;
+    try { slot.w.terminate(); } catch(e){} slot.w = null;
+    if (job && !job.dead) { if ((job.tries = (job.tries || 0) + 1) < 3) Engine.queue.unshift(job); else job.reject(new Error('moteur')); }
+    Engine.boot(Engine.file, 60000).then(function(w){ Engine.attach(slot, w); }, function(){
+      Engine.slots = Engine.slots.filter(function(x){ return x !== slot; });
+      if (Engine.slots.length) { Engine.pump(); return; }
+      Engine.ready = null; Engine.queue.splice(0).forEach(function(j){ j.reject(new Error('moteur')); });
+    });
+    Engine.pump();
+  },
+  // tag : analyse à laquelle appartient le calcul ; sans tag = demande immédiate de l'écran, elle passe devant
+  raw: function(fen, depth, movetime, tag){
+    return Engine.start().then(function(){
+      return new Promise(function(res, rej){
+        if (tag && tag.dead) { rej(new Error('stop')); return; }
+        var job = { fen: fen, depth: depth, movetime: movetime, lines: {}, resolve: res, reject: rej, tag: tag };
+        if (tag) Engine.queue.push(job); else Engine.queue.unshift(job);
+        Engine.pump();
+      });
+    });
+  },
+  evalPos: function(fen, mode, tag){
     var c = new Chess(fen);
     var stm = c.turn() === 'w' ? 1 : -1;
     var legal = c.moves().length;
@@ -909,53 +986,62 @@ var Engine = {
     var strong = Engine.id === 'sf17';
     var depth = mode === 'profonde' ? (strong ? 22 : 16) : (strong ? 18 : 12), mt = mode === 'profonde' ? 4000 : (strong ? 1500 : 1300);
     if (mode === 'eclair') { depth = strong ? 14 : 10; mt = 600; }
-    return Engine.raw(fen, depth, mt).then(function(r){
+    return Engine.raw(fen, depth, mt, tag).then(function(r){
       var a = r.lines[1] || { cp: 0, mate: null, pv: [r.best] }, b = r.lines[2];
       var ev = { cp: a.cp != null ? stm * a.cp : 0, mate: a.mate != null ? stm * a.mate : null, best: r.best, pv: a.pv, legal: legal };
       if (b && legal > 1) ev.second = { cp: b.cp != null ? stm * b.cp : 0, mate: b.mate != null ? stm * b.mate : null, move: b.pv[0] };
       return ev;
     });
   },
-  stop: function(){
-    // les calculs en attente sont libérés (sinon une analyse interrompue pouvait rester bloquée)
-    var q = Engine.queue.splice(0); q.forEach(function(j){ j.resolve({ best: null, lines: {} }); });
-    if (Engine.w && Engine.busy) Engine.w.postMessage('stop');
+  // annule une analyse ; un calcul interrompu n'est jamais enregistré
+  cancel: function(tag){
+    tag.dead = true;
+    Engine.queue = Engine.queue.filter(function(j){ if (j.tag !== tag) return true; j.reject(new Error('stop')); return false; });
+    Engine.slots.forEach(function(sl){ if (sl.job && sl.job.tag === tag) { sl.job.dead = true; sl.job.reject(new Error('stop')); sl.w.postMessage('stop'); } });
   }
 };
 function setEngineStatus(t){ var el = $('#engineStatus'); if (el) el.textContent = t; }
 
-var Run = { token: 0, active: null };
-// analyse interrompue (onglet fermé, iPhone en veille…) : on garde les positions déjà calculées
-var Partial = { get: function(){ try { return JSON.parse(localStorage.getItem('cc:partial') || 'null'); } catch(e){ return null; } },
-  set: function(o){ try { if (o) localStorage.setItem('cc:partial', JSON.stringify(o)); else localStorage.removeItem('cc:partial'); } catch(e){} } };
-function analyzeGame(id, onProg, forceMode, auto){
-  var g = getGame(id); if (!g) return Promise.reject(new Error('partie illisible'));
-  var token = Run.token; var mode = forceMode || S.mode; var owner = S.user;
-  return Engine.start().then(function(){
-  var evals = [];
-  var pa = Partial.get();
-  if (pa && pa.id === id && pa.mode === mode && pa.engine === Engine.id && pa.user === owner && pa.evals && pa.evals.length < g.fens.length) evals = pa.evals.slice();
-  Run.active = id; Run.owner = token;
-  var i = evals.length;
-  if (i) onProg && onProg(i / g.fens.length);
-  function step(){
-    if (token !== Run.token) return Promise.reject(new Error('stop'));
-    if (i >= g.fens.length) return Promise.resolve();
-    return Engine.evalPos(g.fens[i], mode).then(function(ev){
-      evals.push(slimEval(ev)); i++; onProg && onProg(i / g.fens.length);
-      if (i % 4 === 0) Partial.set({ id: id, mode: mode, engine: Engine.id, user: owner, evals: evals });
-      return step();
-    });
+var Run = { active: null, tag: null, level: null, frac: 0 };
+// analyses interrompues (onglet fermé, iPhone en veille…) : les positions déjà calculées sont gardées
+var Partial = {
+  all: function(){ try { return JSON.parse(localStorage.getItem('cc:partials') || '[]'); } catch(e){ return []; } },
+  key: function(id, mode){ return S.user.toLowerCase() + '|' + id + '|' + mode + '|' + Engine.id; },
+  get: function(id, mode){ var k = Partial.key(id, mode), f = Partial.all().filter(function(x){ return x.k === k; })[0]; return f ? f.evals : null; },
+  set: function(id, mode, evals){
+    var k = Partial.key(id, mode), l = Partial.all().filter(function(x){ return x.k !== k; });
+    if (evals) l.unshift({ k: k, evals: evals });
+    try { localStorage.removeItem('cc:partial'); localStorage.setItem('cc:partials', JSON.stringify(l.slice(0, 3))); } catch(e){}
   }
-  return step().then(function(){
-    if (S.user !== owner) throw new Error('stop');
-    Partial.set(null);
-    if (Run.owner === token) Run.active = null;
-    var rec = { mode: mode, at: Date.now(), engine: Engine.id || '', evals: evals.map(slimEval) };
-    if (forceMode === 'eclair' && auto) rec.auto = true;
-    return Store.put('analyses', id, rec).then(function(){ delete S.reviews[id]; buildDrills(id); return rec; });
-  }, function(e){ if (Run.owner === token) Run.active = null; throw e; });
-  });
+};
+function goodEval(e){ return !!(e && (e.terminal || e.best)); }
+function analyzeGame(id, mode, onProg){
+  var g = getGame(id); if (!g) return Promise.reject(new Error('partie illisible'));
+  var owner = S.user, tag = { id: id }, n = g.fens.length, done = 0;
+  Run.active = id; Run.tag = tag; Run.level = mode; Run.frac = 0;
+  var old = S.analyses[id];
+  return Engine.start().then(function(){
+    if (tag.dead) throw new Error('stop');
+    var evals = Partial.get(id, mode);
+    if (!evals && old && old.mode === mode && old.evals) evals = old.evals;   // analyse abîmée : on ne refait que les trous
+    evals = evals && evals.length === n ? evals.slice() : new Array(n).fill(null);
+    var prog = function(){ Run.frac = done / n; onProg && onProg(Run.frac); };
+    return Promise.all(g.fens.map(function(fen, i){
+      if (goodEval(evals[i])) { done++; return null; }
+      return Engine.evalPos(fen, mode, tag).then(function(ev){
+        if (tag.dead) throw new Error('stop');
+        evals[i] = slimEval(ev); done++;
+        if (done % 6 === 0) Partial.set(id, mode, evals);
+        prog();
+      });
+    })).then(function(){
+      if (S.user !== owner || !S.games[id]) throw new Error('stop');
+      return Store.put('analyses', id, { mode: mode, at: Date.now(), engine: Engine.id, evals: evals });
+    }, function(e){ if (S.user === owner && done) Partial.set(id, mode, evals); throw e; }).then(function(){
+      Partial.set(id, mode, null);
+      delete S.reviews[id]; saveCache(id); buildDrills(id);
+    });
+  }).then(function(){ Run.active = null; Run.tag = null; }, function(e){ if (!tag.dead) Engine.cancel(tag); if (Run.tag === tag) { Run.active = null; Run.tag = null; } throw e; });
 }
 function slimEval(e){
   var o = { cp: e.cp, legal: e.legal };
@@ -1094,7 +1180,7 @@ function renderGames(){
         '<span class="gmain"><span class="who"><span class="dot ' + me + '" title="' + (me === 'w' ? 'Tu jouais les Blancs' : 'Tu jouais les Noirs') + '"></span><span class="n">' + esc(opp) + (oppElo ? ' <span class="muted" style="font-weight:500">(' + oppElo + ')</span>' : '') + '</span>' + (rec.demo ? ' <span class="tag-ex">Exemple</span>' : '') + '</span>' +
         '<span class="sub">' + esc(sub) + '</span></span>' +
         '<span class="gside">' + (acc != null ? '<span class="gstats">' + (nBril ? '<span class="gbr" title="Coups brillants">' + clsIcon('brillant', 16) + (nBril > 1 ? nBril : '') + '</span>' : '') + (nGreat ? '<span class="gbr" title="Très bons coups">' + clsIcon('unique', 16) + (nGreat > 1 ? nGreat : '') + '</span>' : '') +
-          '<span class="gcol"><span class="acc">' + acc.toFixed(1) + '</span>précision</span>' + (lvl != null ? '<span class="gcol"><span class="acc lvl' + (myElo && lvl > myElo + 25 ? ' up' : myElo && lvl < myElo - 25 ? ' down' : '') + '">' + lvl + '</span>niveau</span>' : '') + '</span>' : running ? 'analyse…' : 'à analyser') + '</span></button>';
+          '<span class="gcol"><span class="acc">' + acc.toFixed(1) + '</span>précision</span>' + (lvl != null ? '<span class="gcol"><span class="acc lvl' + (myElo && lvl > myElo + 25 ? ' up' : myElo && lvl < myElo - 25 ? ' down' : '') + '">' + lvl + '</span>niveau</span>' : '') + '</span>' : running ? 'analyse…' : BG.bad[id] ? 'illisible' : 'à analyser') + '</span></button>';
     }).join('');
   }
   $$('.grow', el).forEach(function(b){ b.addEventListener('click', function(){ openGame(b.dataset.id, true); }); });
@@ -1106,60 +1192,67 @@ $$('#gfilters .chip').forEach(function(c){ c.addEventListener('click', function(
 }); });
 
 // ---------------- analyse automatique en arrière-plan ----------------
-var BG = { paused: false, running: false, id: null, frac: 0 };
+// Une seule passe par partie, une fois pour toutes : une partie analysée n'est jamais refaite toute seule.
+var BG = { paused: false, wants: [], bad: {}, waiting: null };
 try { BG.paused = localStorage.getItem('cc:bgPaused') === '1'; } catch(e){}
-// parties à analyser : jamais analysées d'abord, puis celles analysées avec l'ancien moteur (Stockfish 10)
-var ENGINE_TARGET = typeof WebAssembly === 'object' ? 'sf17' : 'sf10';
-// 1er temps : aperçu éclair (≈ 15 s par partie) pour que les nouvelles parties soient tout de suite lisibles.
-// 2e temps : analyse complète, partie par partie, des plus récentes aux plus anciennes.
-function bgFresh(){ return realIds().filter(function(id){ return !S.analyses[id]; }); }
-function needsRefine(a){
-  if (!a) return false;
-  // aperçu automatique : on le complète jusqu'au niveau choisi, une seule fois
-  if (a.auto && lvlN(a.mode) < lvlN(S.mode)) return true;
-  return ENGINE_TARGET === 'sf17' && Engine.id !== 'sf10' && a.engine !== 'sf17';
-}
-function bgTodo(){
-  return bgFresh().concat(realIds().filter(function(id){ return needsRefine(S.analyses[id]); }));
-}
+function hasAnalysis(id){ var a = S.analyses[id], g; if (!a || !a.evals) return false; if (a.ok) return true; g = getGame(id); return a.ok = !!g && a.evals.length === g.fens.length && a.evals.every(goodEval); }
+function bgTodo(){ return realIds().filter(function(id){ return !BG.bad[id] && !hasAnalysis(id); }); }
 function updateBgStatus(){
-  var all = realIds().length, todo = bgTodo().length, done = all - todo;
-  var st = $('#batchStatus'), bar = $('#batchProg i'), btn = $('#batchBtn');
-  if (!st) return;
+  var st = $('#batchStatus'), bar = $('#batchProg i'), btn = $('#batchBtn'); if (!st) return;
+  var all = realIds().length, todo = bgTodo().length, done = all - todo, plain = Run.active && !hasAnalysis(Run.active);
   btn.textContent = BG.paused ? 'Reprendre' : 'Mettre en pause';
   btn.hidden = !todo;
-  $('#batchProg').hidden = !all;
-  bar.style.width = (all ? (done + (BG.running ? BG.frac : 0)) / all * 100 : 0).toFixed(1) + '%';
-  if (!all) st.textContent = 'Tes parties analysées apparaîtront ici.';
-  else if (!todo) st.textContent = 'Analyse automatique : tes ' + all + ' parties sont analysées.';
-  else if (BG.paused) st.textContent = 'Analyse en pause · ' + done + ' / ' + all + ' parties.';
-  else { var nf = bgFresh().length;
-    st.textContent = nf ? 'Nouvelles parties : aperçu rapide · encore ' + nf + (BG.running ? ' (en cours…)' : '')
-      : 'Analyse complète en fond · ' + done + ' / ' + all + ' parties' + (BG.running ? ' (en cours…)' : '') + '. Tu peux déjà ouvrir tes parties.'; }
+  $('#batchProg').hidden = !all || !todo;
+  bar.style.width = (all ? (done + (plain ? Run.frac : 0)) / all * 100 : 0).toFixed(1) + '%';
+  if (Store.failed) st.textContent = 'Attention : cet appareil refuse d’enregistrer les analyses (navigation privée ou mémoire pleine).';
+  else if (BG.waiting && todo) st.textContent = 'Le moteur ne démarre pas, nouvel essai dans quelques secondes…';
+  else if (!all) st.textContent = 'Tes parties analysées apparaîtront ici.';
+  else if (!todo) st.textContent = 'Tes ' + all + ' dernières parties sont analysées et enregistrées.';
+  else if (BG.paused) st.textContent = 'Analyse en pause · ' + done + ' / ' + all + ' parties enregistrées.';
+  else st.textContent = 'Analyse · ' + done + ' / ' + all + ' parties enregistrées' + (plain ? ' · en cours : ' + Math.round(Run.frac * 100) + ' %' : '');
+}
+// état de l'analyse dans le panneau « Revue de partie »
+function updateAnaStatus(){
+  var el = $('#anaStatus'), prog = $('#anaProg'), id = S.cur, run = id && Run.active === id;
+  prog.hidden = !run;
+  if (run) { $('#anaProg i').style.width = (Run.frac * 100).toFixed(1) + '%'; el.textContent = (LEVELS[Run.level] || LEVELS.rapide).label + ' · ' + Math.round(Run.frac * 100) + ' %'; }
+  else if (id && BG.bad[id]) el.textContent = 'Analyse impossible.';
+  else if (id && S.games[id] && BG.wants.some(function(w){ return w.id === id; })) el.textContent = 'En attente…';
+  else el.textContent = '';
 }
 function bgPump(){
-  // une nouvelle partie arrive pendant qu'on peaufine une ancienne : la nouvelle passe devant
-  if (BG.running && !BG.fresh && !BG.paused && bgFresh().length) { Run.token++; Engine.stop(); updateBgStatus(); return; }
-  if (BG.paused || BG.running || Run.active) { updateBgStatus(); return; }
-  var todo = bgTodo(); updateBgStatus();
-  if (!todo.length) return;
-  var id = todo[0];
-  BG.fresh = !S.analyses[id];
-  BG.running = true; BG.id = id; BG.frac = 0;
-  Run.token++;
-  var last = 0;
-  var cur = S.analyses[id], target = BG.fresh ? null : (cur && lvlN(cur.mode) > lvlN(S.mode) && !cur.auto ? cur.mode : null);
-  analyzeGame(id, function(f){ BG.frac = f; if (Date.now() - last > 700) { last = Date.now(); updateBgStatus(); } }, BG.fresh ? 'eclair' : target, BG.fresh)
-    .then(function(){
-      BG.running = false; BG.id = null;
-      if (S.tab === 'parties') renderGames(); else if (S.tab === 'analyse' && S.cur === id) renderAnalysis();
-      updateDue(); setTimeout(bgPump, 300);
-    }, function(e){ BG.running = false; BG.id = null; setTimeout(bgPump, e && e.message === 'stop' ? 200 : 1500); });
+  if (Run.active || BG.waiting) { updateBgStatus(); return; }
+  while (BG.wants.length && (!S.games[BG.wants[0].id] || (!BG.wants[0].deep && hasAnalysis(BG.wants[0].id)))) BG.wants.shift();
+  var want = BG.wants[0], id = want ? want.id : BG.paused ? null : bgTodo()[0];
+  updateBgStatus(); updateAnaStatus();
+  if (!id) return;
+  var level = want ? want.level : S.mode, last = 0;
+  Run.active = id; Run.frac = 0; Run.level = level;
+  var was = S.analyses[id] && S.analyses[id].at, key = Store.ik('analyses', id);
+  // déjà analysée dans un autre onglet ? on la reprend au lieu de recalculer
+  (Store.big ? IDB.get(key).catch(function(){}) : Promise.resolve()).then(function(d){
+    if (d && d.at !== was && S.games[id] && (!want || d.mode === level)) { S.analyses[id] = d; delete S.reviews[id]; if (hasAnalysis(id)) { Run.active = null; buildDrills(id); return; } }
+    if (Run.active !== id || Run.void) { Run.void = false; Run.active = null; throw new Error('stop'); }
+    return analyzeGame(id, level, function(){ if (Date.now() - last > 500) { last = Date.now(); updateBgStatus(); updateAnaStatus(); } });
+  }).then(function(){
+    BG.fails = 0;
+    if (want) BG.wants = BG.wants.filter(function(w){ return w !== want; });
+    if (S.tab === 'parties') renderGames(); else if (S.tab === 'analyse') { if (S.cur === id) renderAnalysis(); else renderAnaGames(); }
+    updateDue(); updateAnaStatus(); setTimeout(bgPump, 50);
+  }, function(e){
+    var m = e && e.message;
+    if (Run.active === id && !Run.tag) Run.active = null;
+    if (m === 'stop') { setTimeout(bgPump, 50); return; }
+    if (m === 'partie illisible' || (BG.fails = (BG.fails || 0) + 1) >= 3) { BG.bad[id] = true; BG.fails = 0; BG.wants = BG.wants.filter(function(w){ return w !== want; }); setTimeout(bgPump, 50); }
+    else BG.waiting = setTimeout(function(){ BG.waiting = null; bgPump(); }, 5000);
+    updateBgStatus(); updateAnaStatus();
+  });
 }
+function stopRun(){ if (Run.tag) Engine.cancel(Run.tag); else if (Run.active) Run.void = true; }
 $('#batchBtn').addEventListener('click', function(){
   BG.paused = !BG.paused;
   try { localStorage.setItem('cc:bgPaused', BG.paused ? '1' : '0'); } catch(e){}
-  if (BG.paused && BG.running) { Run.token++; Engine.stop(); }
+  if (BG.paused && !BG.wants.length) stopRun();
   updateBgStatus(); if (!BG.paused) bgPump();
 });
 
@@ -1220,12 +1313,13 @@ $('#userSave').addEventListener('click', function(){
 });
 // changer de joueur : chaque joueur retrouve ses propres parties, analyses et exercices
 function switchUser(v){
-  Run.token++; Engine.stop(); BG.running = false;
+  stopRun(); BG.wants = []; BG.bad = {};
   S.user = v; try { localStorage.setItem('cc:user', JSON.stringify(v)); } catch(e){}
+  S.parsed = {}; S.reviews = {};
   Store.loadUser().then(function(){ switchUser2(); });
 }
 function switchUser2(){
-  S.parsed = {}; S.reviews = {}; S.cur = null; S.vx = null; S.drillCur = null; S.drillState = null;
+  S.cur = null; S.vx = null; S.drillCur = null; S.drillState = null;
   DR.order = []; DR.game = null; DR.tag = null; GP.key = ''; PAT.key = '';
   if (!realIds().length) ensureDemo();
   $('#userIn').value = S.user; $('#whoami').textContent = S.user;
@@ -1312,7 +1406,7 @@ function syncNow(auto){
   setChip('busy', 'Import de tes parties…');
   var user = S.user.toLowerCase(), mcp, total = 0;
   function txtOf(url){
-    if (STANDALONE) return fetch(url, { cache: 'no-store' }).then(function(r){ if (!r.ok) throw { msg: r.status === 404 ? 'Pseudo introuvable sur chess.com : vérifie-le dans les réglages.' : 'chess.com ne répond pas (' + r.status + '). Réessaie dans un instant.' }; return r.text(); });
+    if (STANDALONE) return fetch(url, { cache: 'no-cache' }).then(function(r){ if (!r.ok) throw { msg: r.status === 404 ? 'Pseudo introuvable sur chess.com : vérifie-le dans les réglages.' : 'chess.com ne répond pas (' + r.status + '). Réessaie dans un instant.' }; return r.text(); });
     return mcp.callTool(BROWSER, 'navigate', { url: url }).then(function(){
       return mcp.callTool(BROWSER, 'get_page_text', { max_chars: 3000000 });
     }).then(resultText);
@@ -1326,17 +1420,24 @@ function syncNow(auto){
     var arch;
     try { arch = JSON.parse(txt.slice(a, b + 1)).archives || []; } catch(e){ throw { msg: 'Réponse de chess.com illisible. Réessaie dans un instant.' }; }
     if (!arch.length) throw { msg: 'Aucune partie trouvée pour « ' + S.user + ' ». Vérifie ton pseudo dans les réglages.' };
-    var months = arch.slice(S.lastSync ? -2 : -12).reverse();
+    // seulement les dernières parties, et seulement les mois qui ont pu changer depuis la dernière synchro
+    var months = arch.slice(-12).reverse(), seen = 0, deep = Store.raw(Store.key('lastSync') + ':deep', 0) && realIds().length > 0;
     return months.reduce(function(p, url, k){
       return p.then(function(){
-        setChip('busy', 'Import · mois ' + (k + 1) + ' sur ' + months.length);
-        return txtOf(url).then(function(t){ return importPgns(extractPgns(t), 'chess.com'); })
+        if (seen >= LIMIT || S.user.toLowerCase() !== user) return;
+        var ym = url.match(/(\d{4})\/(\d\d)$/);
+        if (deep && k > 0 && ym && S.lastSync && Date.UTC(+ym[1], +ym[2], 1) + DAY < S.lastSync) return;
+        setChip('busy', 'Import de tes parties…');
+        return txtOf(url).then(function(t){
+          var l = extractPgns(t).sort(function(a, b){ return quickTs(b) - quickTs(a); }).slice(0, LIMIT - seen); seen += l.length;
+          return importPgns(l, 'chess.com');
+        })
           .then(function(res){ total += res.added; if (res.added) { renderGamesIfVisible(); bgPump(); } });
       });
     }, Promise.resolve());
   }).then(function(){
     Sync.available = true;
-    S.lastSync = Date.now(); Store.putProfile();
+    if (S.user.toLowerCase() === user) { S.lastSync = Date.now(); Store.putProfile(); try { localStorage.setItem(Store.key('lastSync') + ':deep', '1'); } catch(e){} }
     if (!auto || total) st.textContent = total ? total + ' nouvelle' + (total > 1 ? 's parties importées' : ' partie importée') + '.' : 'Déjà à jour : aucune nouvelle partie.';
     bgPump();
   }).catch(function(e){
@@ -1376,19 +1477,15 @@ function startAutoSync(){
 function openGame(id, go){
   if (S.cur !== id) { S.cur = id; S.ply = 0; S.vx = null; S.sel = null; S.flip = meOf(id) === 'b'; AI.reset(); }
   if (go) setTab('analyse'); else renderAnalysis();
-  if (!S.analyses[id] && Run.active !== id) startAnalysis(id);
-  else if (!S.analyses[id]) $('#anaStatus').textContent = 'Analyse automatique en cours…';
+  if (!hasAnalysis(id) && !BG.bad[id]) startAnalysis(id); else updateAnaStatus();
 }
+// la partie demandée passe devant ; ce qui était en cours reprendra ensuite là où il s'est arrêté
 function startAnalysis(id, level){
-  Run.token++; Engine.stop();
-  var prog = $('#anaProg'), bar = $('#anaProg i');
-  prog.hidden = false; bar.style.width = '0%';
-  $('#anaStatus').textContent = level ? 'Analyse ' + LEVELS[level].label.toLowerCase() + '…' : 'Analyse en cours…';
-  Run.manual = id;
-  renderAnalysis();
-  analyzeGame(id, function(f){ if (S.cur === id) { bar.style.width = (f * 100).toFixed(1) + '%'; $('#anaStatus').textContent = (level ? LEVELS[level].label + ' · ' : 'Analyse ') + Math.round(f * 100) + ' %'; } }, level || 'eclair', !level)
-    .then(function(){ Run.manual = null; if (S.cur === id) { prog.hidden = true; $('#anaStatus').textContent = ''; renderAnalysis(); } renderGamesIfVisible(); setTimeout(bgPump, 500); })
-    .catch(function(e){ Run.manual = null; if (S.cur === id) { prog.hidden = true; $('#anaStatus').textContent = e && e.message === 'stop' ? 'Analyse interrompue.' : 'Analyse impossible.'; } setTimeout(bgPump, 1500); });
+  if (Run.active === id && (!level || Run.level === level)) { updateAnaStatus(); return; }
+  BG.wants = BG.wants.filter(function(w){ return w.id !== id; });
+  BG.wants.unshift({ id: id, level: level || S.mode, deep: !!level });
+  if (Run.active) stopRun(); else bgPump();
+  renderAnalysis(); updateAnaStatus();
 }
 function renderGamesIfVisible(){ if (S.tab === 'parties') renderGames(); }
 
@@ -1600,7 +1697,7 @@ function renderAnalysis(){
   var me = meOf(id), rev = getReview(id), a = S.analyses[id];
   var n = g.uci.length; S.ply = Math.max(0, Math.min(n, S.ply));
   var v = S.vx, ply = S.ply;
-  if (a && $('#anaProg').hidden) $('#anaStatus').textContent = '';
+  updateAnaStatus();
   var showSum = !v && ply === 0;
   $('#rpSum').hidden = !showSum; $('#rpMove').hidden = showSum;
   $('#toSum').hidden = showSum;
@@ -1729,9 +1826,9 @@ function renderSummary(g, rev, a, me, id){
     }).join('') + '</div>';
   h += '<div id="aiGameOut">' + (AI.gameOut[id] || '') + '</div>';
   if (a && !(S.games[id] && S.games[id].demo)) {
-    var L = LEVELS[a.mode] || LEVELS.rapide, busy = Run.manual === id;
+    var L = LEVELS[a.mode] || LEVELS.rapide, busy = BG.wants.some(function(w){ return w.id === id && w.deep; });
     h += '<div class="lvlrow"><span>Analyse <b>' + L.label.toLowerCase() + '</b> · ' + (a.engine === 'sf17' ? 'Stockfish 17' : 'Stockfish 10') + ' · enregistrée</span>' +
-      (a.mode !== 'profonde' && !busy ? '<button class="btn small" id="deepBtn">Analyse poussée (≈ 3 min)</button>' : busy ? '<span class="note">analyse poussée en cours…</span>' : '') + '</div>';
+      (a.mode !== 'profonde' && !busy ? '<button class="btn small" id="deepBtn">Analyse poussée (≈ 1 à 2 min)</button>' : busy ? '<span class="note">analyse poussée en cours…</span>' : '') + '</div>';
   }
   el.innerHTML = h;
   var db = $('#deepBtn'); if (db) db.addEventListener('click', function(){ startAnalysis(id, 'profonde'); });
